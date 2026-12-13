@@ -1,0 +1,174 @@
+name: Build DimX Hub Windows Installer
+
+on:
+  push:
+    paths:
+      - 'DIMX_HUB_PREMIUM.zip'
+      - '.github/workflows/main.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ZIP exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "DIMX_HUB_PREMIUM.zip")) {
+            Write-Error "DIMX_HUB_PREMIUM.zip not found in repository root"
+            exit 1
+          }
+          Write-Host "ZIP found: DIMX_HUB_PREMIUM.zip"
+
+      - name: Extract sources
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "DIMX_HUB_PREMIUM.zip" -DestinationPath "src" -Force
+          Write-Host "Extracted to src/"
+          Get-ChildItem -Recurse src | Select-Object FullName
+
+      - name: Locate project root
+        id: locate
+        shell: pwsh
+        run: |
+          $main = Get-ChildItem -Path "src" -Recurse -Filter "main.py" | Select-Object -First 1
+          if (-not $main) {
+            Write-Error "main.py not found after extraction"
+            exit 1
+          }
+          $root = $main.DirectoryName
+          Write-Host "Project root: $root"
+          echo "PROJECT_ROOT=$root" >> $env:GITHUB_OUTPUT
+
+          if (-not (Test-Path "$root\requirements.txt")) {
+            Write-Error "requirements.txt not found in $root"
+            exit 1
+          }
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: ${{ steps.locate.outputs.PROJECT_ROOT }}/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.PROJECT_ROOT }}
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Syntax check
+        working-directory: ${{ steps.locate.outputs.PROJECT_ROOT }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Filter "*.py"
+          foreach ($f in $files) {
+            Write-Host "Checking $($f.FullName)"
+            python -m py_compile $f.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Syntax error in $($f.FullName)"
+              exit 1
+            }
+          }
+          Write-Host "All Python files passed syntax check"
+
+      - name: Build with PyInstaller
+        working-directory: ${{ steps.locate.outputs.PROJECT_ROOT }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          pyinstaller --noconfirm --clean --windowed --name "DimXHub" `
+            --add-data "app;app" `
+            --hidden-import=pynput.keyboard._win32 `
+            --hidden-import=pynput.mouse._win32 `
+            --collect-all PySide6 `
+            --collect-all pynput `
+            main.py
+
+          if (-not (Test-Path "dist\DimXHub\DimXHub.exe")) {
+            Write-Error "PyInstaller failed to produce DimXHub.exe"
+            exit 1
+          }
+          Write-Host "EXE built successfully"
+          Get-ChildItem -Recurse dist\DimXHub | Select-Object FullName
+
+      - name: Create portable ZIP
+        working-directory: ${{ steps.locate.outputs.PROJECT_ROOT }}
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\DimXHub\*" -DestinationPath "dist\DimXHub-Portable.zip" -Force
+          Write-Host "Portable ZIP created"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          Write-Host "Inno Setup installed"
+
+      - name: Compile installer
+        working-directory: ${{ steps.locate.outputs.PROJECT_ROOT }}
+        shell: pwsh
+        run: |
+          $iss = Get-ChildItem -Recurse -Filter "DimXHub.iss" | Select-Object -First 1
+          if (-not $iss) {
+            Write-Error "DimXHub.iss not found"
+            exit 1
+          }
+          Write-Host "Using ISS: $($iss.FullName)"
+
+          # Ensure output dir exists relative to ISS
+          $issDir = $iss.DirectoryName
+          $distDir = Join-Path (Split-Path $issDir -Parent) "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" $iss.FullName
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Inno Setup compilation failed"
+            exit 1
+          }
+
+          $setup = Get-ChildItem -Path $distDir -Filter "DimX-Hub-Setup.exe" -Recurse | Select-Object -First 1
+          if (-not $setup) {
+            # Try alternative locations
+            $setup = Get-ChildItem -Path . -Filter "DimX-Hub-Setup.exe" -Recurse | Select-Object -First 1
+          }
+          if (-not $setup) {
+            Write-Error "Installer EXE not found after compilation"
+            exit 1
+          }
+          Write-Host "Installer created: $($setup.FullName)"
+          echo "SETUP_PATH=$($setup.FullName)" >> $env:GITHUB_ENV
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DimX-Hub-Setup
+          path: |
+            **/DimX-Hub-Setup.exe
+          retention-days: 30
+
+      - name: Upload Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DimXHub-Portable
+          path: |
+            **/DimXHub-Portable.zip
+            **/DimXHub/DimXHub.exe
+          retention-days: 30
+
+      - name: Build summary
+        shell: pwsh
+        run: |
+          Write-Host "========================================="
+          Write-Host " DimX Hub build completed successfully"
+          Write-Host "========================================="
+          Get-ChildItem -Recurse -Filter "DimX-Hub-Setup.exe" | ForEach-Object { Write-Host "Installer: $($_.FullName) ($([math]::Round($_.Length/1MB,2)) MB)" }
+          Get-ChildItem -Recurse -Filter "DimXHub-Portable.zip" | ForEach-Object { Write-Host "Portable:  $($_.FullName) ($([math]::Round($_.Length/1MB,2)) MB)" }
